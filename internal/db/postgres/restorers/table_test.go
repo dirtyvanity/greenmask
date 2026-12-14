@@ -4,8 +4,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
+	"io"
+	"testing"
+	"testing/iotest"
 
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 
 	"github.com/greenmaskio/greenmask/internal/db/postgres/pgrestore"
 	"github.com/greenmaskio/greenmask/internal/db/postgres/toc"
@@ -125,5 +131,70 @@ func (s *restoresSuite) Test_TableRestorer_check_triggers_errors() {
 		s.Require().NoError(err)
 		err = tr.Execute(ctx, utils.NewPGConn(conn))
 		s.Require().NoError(err)
+	})
+}
+
+func (s *restoresSuite) Test_TableRestorer_readErrorKeepsConnectionUsable() {
+	for _, batchSize := range []int64{0, 1} {
+		s.Run(fmt.Sprintf("batch_size_%d", batchSize), func() {
+			ctx := context.Background()
+			conn, err := s.GetConnection(ctx)
+			s.Require().NoError(err)
+			defer conn.Close(ctx)
+
+			_, err = conn.Exec(ctx, "CREATE TEMP TABLE bad (id int); CREATE TEMP TABLE good (id int)")
+			s.Require().NoError(err)
+
+			restore := func(table string, truncate bool) error {
+				var buf bytes.Buffer
+				gz := gzip.NewWriter(&buf)
+				_, err := gz.Write([]byte("1\n"))
+				s.Require().NoError(err)
+				s.Require().NoError(gz.Flush())
+				s.Require().NoError(gz.Close())
+				if truncate {
+					// Leave a complete row but cut off the gzip trailer.
+					buf.Truncate(buf.Len() - 1)
+				}
+
+				st := new(testutils.StorageMock)
+				st.On("GetObject", ctx, table).Return(&readCloserMock{Buffer: &buf}, nil)
+				schema := "pg_temp"
+				stmt := "COPY " + table + " FROM stdin"
+				entry := &toc.Entry{Namespace: &schema, Tag: &table, FileName: &table, CopyStmt: &stmt}
+				opt := &pgrestore.DataSectionSettings{BatchSize: batchSize}
+				return NewTableRestorer(entry, st, opt).Execute(ctx, utils.NewPGConn(conn))
+			}
+
+			err = restore("bad", true)
+			var ignored *IgnoredError
+			s.Require().ErrorAs(err, &ignored)
+			s.Require().ErrorIs(err, io.ErrUnexpectedEOF)
+			s.Require().NoError(restore("good", false))
+
+			var bad, good int
+			err = conn.QueryRow(ctx, "SELECT (SELECT count(*) FROM bad), (SELECT count(*) FROM good)").Scan(&bad, &good)
+			s.Require().NoError(err)
+			s.Equal(0, bad)
+			s.Equal(1, good)
+		})
+	}
+}
+
+func TestAbortCopyOnReadErrorPreservesBothErrors(t *testing.T) {
+	t.Run("send CopyFail", func(t *testing.T) {
+		r, w := io.Pipe()
+		require.NoError(t, r.Close())
+		f := pgproto3.NewFrontend(r, w)
+		err := abortCopyOnReadError(t.Context(), f, io.ErrUnexpectedEOF)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	})
+
+	t.Run("receive ReadyForQuery", func(t *testing.T) {
+		f := pgproto3.NewFrontend(iotest.ErrReader(io.ErrClosedPipe), io.Discard)
+		err := abortCopyOnReadError(t.Context(), f, io.ErrUnexpectedEOF)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
 	})
 }

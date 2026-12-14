@@ -170,7 +170,7 @@ func (td *TableRestorer) streamCopyDataByBatch(ctx context.Context, f *pgproto3.
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return fmt.Errorf("error readimg from table dump: %w", err)
+			return abortCopyOnReadError(ctx, f, err)
 		}
 		if isTerminationSeq(buf) {
 			break
@@ -211,7 +211,7 @@ func (td *TableRestorer) streamCopyData(ctx context.Context, f *pgproto3.Fronten
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return fmt.Errorf("error readimg from table dump: %w", err)
+			return abortCopyOnReadError(ctx, f, err)
 		}
 
 		err = sendMessage(f, &pgproto3.CopyData{Data: buf[:n]})
@@ -225,6 +225,25 @@ func (td *TableRestorer) streamCopyData(ctx context.Context, f *pgproto3.Fronten
 		}
 	}
 	return nil
+}
+
+// A read error leaves PostgreSQL in COPY IN. End the copy and consume the
+// expected ErrorResponse through ReadyForQuery before Execute rolls back.
+func abortCopyOnReadError(ctx context.Context, f *pgproto3.Frontend, cause error) error {
+	readErr := fmt.Errorf("error reading from table dump: %w", cause)
+	if err := sendMessage(f, &pgproto3.CopyFail{Message: "table dump read failed"}); err != nil {
+		return fmt.Errorf("%w: sending CopyFail: %w", readErr, err)
+	}
+	for ctx.Err() == nil {
+		msg, err := f.Receive()
+		if err != nil {
+			return fmt.Errorf("%w: draining COPY response: %w", readErr, err)
+		}
+		if _, ok := msg.(*pgproto3.ReadyForQuery); ok {
+			return readErr
+		}
+	}
+	return fmt.Errorf("%w: draining COPY response: %w", readErr, ctx.Err())
 }
 
 // completeBatch - complete batch of pgcopy data and initiate new one
